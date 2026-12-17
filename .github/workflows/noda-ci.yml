@@ -1,10 +1,11 @@
-# DRAFT (PAE-1143): proposed .github/workflows/noda-ci.yml for noda-ai/sccache.
-# Not committed or pushed anywhere. A new file starts enabled; the inherited
-# ci.yml stays disabled_manually and is not touched.
+# noda-ci: minimal CI for the noda-ai/sccache fork (PAE-1143).
+# A new workflow file starts enabled; the inherited ci.yml stays
+# disabled_manually and is not touched.
 #
-# Scope: only what Scott asked for on PR #3: cargo fmt, clippy, and the lib
-# tests, on one Linux runner, on the same toolchain as the upstream lint job
-# (1.85.0, "oldest supported"). No macOS/Windows/CUDA/FreeBSD/coverage/release.
+# Runs on one Linux runner with the toolchain of the upstream lint job
+# (1.85.0, the oldest supported): cargo fmt --check, cargo clippy -D warnings
+# (same flags as ci.yml), and the lib tests. No macOS/Windows/CUDA/FreeBSD,
+# coverage or release jobs.
 name: noda-ci
 
 on:
