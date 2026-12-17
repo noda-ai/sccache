@@ -244,6 +244,11 @@ impl Storage for InMemoryStorage {
         }
     }
 
+    // Mirrors the raw-capable backends (`RemoteStorage`, `DiskCache`): one read
+    // returns both the parsed entry and the raw bytes. It is logged only in
+    // `raw_access_log` (via `get_raw`), not in `access_log`, so tests that go
+    // through the multilevel non-first-level path assert on the raw log, and an
+    // empty `access_log` proves `get()` was not also called on that level.
     async fn get_with_raw(&self, key: &str) -> Result<(Cache, Option<Bytes>)> {
         let Some(bytes) = self.get_raw(key).await? else {
             return Ok((Cache::Miss, None));
