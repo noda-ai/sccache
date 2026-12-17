@@ -345,6 +345,16 @@ fn test_multilevel_raw_hit_reads_backend_once() {
             l1.get_raw_access_log().lock().await.as_slice(),
             &["get_raw:single_read_key"]
         );
+
+        // The entry must come from that single raw read, not from a second,
+        // plain `get()` of the same key on the remote level. The raw log alone
+        // cannot tell the two apart: reading with `get()` and then `get_raw()`
+        // also leaves exactly one raw entry.
+        let plain_reads = l1.get_access_log().lock().await.clone();
+        assert!(
+            plain_reads.is_empty(),
+            "remote level was also read with get(): {plain_reads:?}"
+        );
     });
 }
 
