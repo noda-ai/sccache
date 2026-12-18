@@ -1722,3 +1722,138 @@ async fn test_l0_transient_readonly_probe_recovers() {
     assert_eq!(storage.check().await.unwrap(), CacheMode::ReadWrite);
     assert_eq!(remote.check_calls.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn test_disk_cache_get_with_raw_hit_and_miss() {
+    // DiskCache overrides get_with_raw to read the entry once; it must agree
+    // with get() / get_raw() on both a miss and a hit.
+    let runtime = RuntimeBuilder::new_multi_thread()
+        .enable_all()
+        .worker_threads(1)
+        .build()
+        .unwrap();
+    let tempdir = TempBuilder::new()
+        .prefix("sccache_disk_get_with_raw")
+        .tempdir()
+        .unwrap();
+    let disk = DiskCache::new(
+        tempdir.path(),
+        1024 * 1024,
+        runtime.handle(),
+        PreprocessorCacheModeConfig::default(),
+        CacheMode::ReadWrite,
+        vec![],
+    );
+
+    runtime.block_on(async {
+        let (miss, raw) = disk.get_with_raw("absent_key").await.unwrap();
+        assert!(matches!(miss, Cache::Miss));
+        assert!(raw.is_none());
+
+        disk.put("present_key", CacheWrite::default())
+            .await
+            .unwrap();
+        let (hit, raw) = disk.get_with_raw("present_key").await.unwrap();
+        assert!(matches!(hit, Cache::Hit(_)));
+        let expected = disk.get_raw("present_key").await.unwrap().unwrap();
+        assert_eq!(raw.unwrap(), expected);
+    });
+}
+
+/// A backend that does not override `get_with_raw`, so it exercises the trait
+/// default. Counts `get()` and `get_raw()` calls.
+struct DefaultGetWithRawStorage {
+    entry: Vec<u8>,
+    get_calls: std::sync::atomic::AtomicU64,
+    raw_calls: std::sync::atomic::AtomicU64,
+    raw_fails: bool,
+}
+
+impl DefaultGetWithRawStorage {
+    fn new(raw_fails: bool) -> Self {
+        Self {
+            entry: CacheWrite::default().finish().unwrap(),
+            get_calls: Default::default(),
+            raw_calls: Default::default(),
+            raw_fails,
+        }
+    }
+}
+
+#[async_trait]
+impl Storage for DefaultGetWithRawStorage {
+    async fn get(&self, key: &str) -> Result<Cache> {
+        self.get_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if key == "hit" {
+            Ok(Cache::Hit(CacheRead::from(Cursor::new(
+                self.entry.clone(),
+            ))?))
+        } else {
+            Ok(Cache::Miss)
+        }
+    }
+    async fn put(&self, _key: &str, _entry: CacheWrite) -> Result<Duration> {
+        Ok(Duration::ZERO)
+    }
+    async fn get_raw(&self, key: &str) -> Result<Option<Bytes>> {
+        self.raw_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.raw_fails {
+            return Err(anyhow!("Intentional raw read failure for testing"));
+        }
+        Ok((key == "hit").then(|| Bytes::from(self.entry.clone())))
+    }
+    fn location(&self) -> String {
+        "DefaultGetWithRaw".to_string()
+    }
+    async fn current_size(&self) -> Result<Option<u64>> {
+        Ok(None)
+    }
+    async fn max_size(&self) -> Result<Option<u64>> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn test_default_get_with_raw_calls_get_raw_only_on_hit() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let runtime = RuntimeBuilder::new_multi_thread()
+        .enable_all()
+        .worker_threads(1)
+        .build()
+        .unwrap();
+    let storage = DefaultGetWithRawStorage::new(false);
+
+    runtime.block_on(async {
+        let (miss, raw) = storage.get_with_raw("miss").await.unwrap();
+        assert!(matches!(miss, Cache::Miss));
+        assert!(raw.is_none());
+        assert_eq!(storage.get_calls.load(SeqCst), 1);
+        assert_eq!(storage.raw_calls.load(SeqCst), 0, "no raw read on a miss");
+
+        let (hit, raw) = storage.get_with_raw("hit").await.unwrap();
+        assert!(matches!(hit, Cache::Hit(_)));
+        assert_eq!(raw.unwrap().to_vec(), storage.entry);
+        assert_eq!(storage.get_calls.load(SeqCst), 2);
+        assert_eq!(storage.raw_calls.load(SeqCst), 1, "one raw read on a hit");
+    });
+}
+
+#[test]
+fn test_default_get_with_raw_swallows_raw_read_error() {
+    // The historical behaviour: a failing get_raw() must not turn a hit into
+    // an error; the hit is returned and backfill is simply skipped.
+    let runtime = RuntimeBuilder::new_multi_thread()
+        .enable_all()
+        .worker_threads(1)
+        .build()
+        .unwrap();
+    let storage = DefaultGetWithRawStorage::new(true);
+
+    runtime.block_on(async {
+        let (hit, raw) = storage.get_with_raw("hit").await.unwrap();
+        assert!(matches!(hit, Cache::Hit(_)));
+        assert!(raw.is_none());
+    });
+}

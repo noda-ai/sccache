@@ -56,7 +56,7 @@ jobs:
       # test_server_port_in_use launches the real sccache binary, which
       # `cargo test --lib` does not build.
       - run: cargo build --locked
-      # Lib tests only: the cache::multilevel tests Scott asked for are in here.
+      # Lib tests only; the cache::multilevel tests are included.
       # RUSTC_WRAPPER is cleared as in upstream so no cache wrapper is involved.
       - run: cargo test --locked --lib
         env:
