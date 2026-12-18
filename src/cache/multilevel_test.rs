@@ -202,6 +202,7 @@ struct InMemoryStorage {
     /// Leading check() calls that report ReadOnly, as RemoteStorage does when
     /// its write probe fails.
     read_only_checks: u64,
+    raw_access_log: Arc<Mutex<Vec<String>>>,
 }
 
 impl InMemoryStorage {
@@ -212,11 +213,16 @@ impl InMemoryStorage {
             check_calls: AtomicU64::new(0),
             fail_first_check: false,
             read_only_checks: 0,
+            raw_access_log: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
     fn get_access_log(&self) -> Arc<Mutex<Vec<String>>> {
         Arc::clone(&self.access_log)
+    }
+
+    fn get_raw_access_log(&self) -> Arc<Mutex<Vec<String>>> {
+        Arc::clone(&self.raw_access_log)
     }
 }
 
@@ -235,6 +241,22 @@ impl Storage for InMemoryStorage {
                 }
             }
             None => Ok(Cache::Miss),
+        }
+    }
+
+    // Mirrors the raw-capable backends (`RemoteStorage`, `DiskCache`): one read
+    // returns both the parsed entry and the raw bytes. It is logged only in
+    // `raw_access_log` (via `get_raw`), not in `access_log`, so tests that go
+    // through the multilevel non-first-level path assert on the raw log, and an
+    // empty `access_log` proves `get()` was not also called on that level.
+    async fn get_with_raw(&self, key: &str) -> Result<(Cache, Option<Bytes>)> {
+        let Some(bytes) = self.get_raw(key).await? else {
+            return Ok((Cache::Miss, None));
+        };
+        let raw_bytes = bytes.clone();
+        match CacheRead::from(Cursor::new(bytes)) {
+            Ok(entry) => Ok((Cache::Hit(entry), Some(raw_bytes))),
+            Err(error) => Err(error),
         }
     }
 
@@ -276,6 +298,10 @@ impl Storage for InMemoryStorage {
     /// This simulates the behavior of real remote backends (S3, Redis, etc.) that
     /// can efficiently return raw serialized cache entries for backfilling.
     async fn get_raw(&self, key: &str) -> Result<Option<Bytes>> {
+        self.raw_access_log
+            .lock()
+            .await
+            .push(format!("get_raw:{}", key));
         Ok(self.data.lock().await.get(key).cloned().map(Bytes::from))
     }
 
@@ -287,6 +313,54 @@ impl Storage for InMemoryStorage {
             .insert(key.to_string(), data.to_vec());
         Ok(Duration::ZERO)
     }
+}
+
+#[test]
+fn test_multilevel_raw_hit_reads_backend_once() {
+    let runtime = RuntimeBuilder::new_multi_thread()
+        .enable_all()
+        .worker_threads(1)
+        .build()
+        .unwrap();
+
+    let l0 = Arc::new(InMemoryStorage::new());
+    let l1 = Arc::new(InMemoryStorage::new());
+    let storage = MultiLevelStorage::new(vec![
+        l0.clone() as Arc<dyn Storage>,
+        l1.clone() as Arc<dyn Storage>,
+    ]);
+
+    runtime.block_on(async {
+        let entry = CacheWrite::default();
+        l1.put("single_read_key", entry).await.unwrap();
+
+        // Ignore setup writes and assert the lookup path itself.  A raw-capable
+        // level should be read once, then the same bytes should feed both
+        // parsing and the asynchronous backfill.
+        l0.get_access_log().lock().await.clear();
+        l1.get_access_log().lock().await.clear();
+        l1.get_raw_access_log().lock().await.clear();
+
+        assert!(matches!(
+            storage.get("single_read_key").await.unwrap(),
+            Cache::Hit(_)
+        ));
+
+        assert_eq!(
+            l1.get_raw_access_log().lock().await.as_slice(),
+            &["get_raw:single_read_key"]
+        );
+
+        // The entry must come from that single raw read, not from a second,
+        // plain `get()` of the same key on the remote level. The raw log alone
+        // cannot tell the two apart: reading with `get()` and then `get_raw()`
+        // also leaves exactly one raw entry.
+        let plain_reads = l1.get_access_log().lock().await.clone();
+        assert!(
+            plain_reads.is_empty(),
+            "remote level was also read with get(): {plain_reads:?}"
+        );
+    });
 }
 
 #[test]
@@ -1005,6 +1079,8 @@ fn test_sequential_read_order() {
     let l0_log = l0.get_access_log();
     let l1_log = l1.get_access_log();
     let l2_log = l2.get_access_log();
+    let l1_raw_log = l1.get_raw_access_log();
+    let l2_raw_log = l2.get_raw_access_log();
 
     // Put data only in L2 (slowest level)
     let key = "test_key_12345678901234567890";
@@ -1030,15 +1106,22 @@ fn test_sequential_read_order() {
         let l1_accesses = l1_log.lock().await;
         let l2_accesses = l2_log.lock().await;
 
-        // Each level should have been accessed exactly once for get
+        // L0 still uses get(); raw-capable lower levels use one get_raw() to
+        // both parse and backfill the hit.
         assert_eq!(l0_accesses.len(), 1, "L0 should be checked first");
-        assert_eq!(l1_accesses.len(), 1, "L1 should be checked second");
-        assert_eq!(l2_accesses.len(), 2, "L2: put (setup) + get (check)");
+        assert_eq!(l1_accesses.len(), 0, "L1 should use raw lookup");
+        assert_eq!(l2_accesses.len(), 1, "L2 should contain setup put only");
+        assert_eq!(
+            l1_raw_log.lock().await.as_slice(),
+            &[format!("get_raw:{}", key)]
+        );
+        assert_eq!(
+            l2_raw_log.lock().await.as_slice(),
+            &[format!("get_raw:{}", key)]
+        );
 
         assert_eq!(l0_accesses[0], format!("get:{}", key));
-        assert_eq!(l1_accesses[0], format!("get:{}", key));
         assert_eq!(l2_accesses[0], format!("put:{}", key)); // from setup
-        assert_eq!(l2_accesses[1], format!("get:{}", key)); // from sequential check
     });
 }
 
@@ -1057,6 +1140,7 @@ fn test_read_stops_at_first_hit_not_parallel() {
     let l0_log = l0.get_access_log();
     let l1_log = l1.get_access_log();
     let l2_log = l2.get_access_log();
+    let l1_raw_log = l1.get_raw_access_log();
 
     let key = "test_key_early_hit_1234567890ab";
 
@@ -1084,7 +1168,15 @@ fn test_read_stops_at_first_hit_not_parallel() {
         let l2_accesses = l2_log.lock().await;
 
         assert_eq!(l0_accesses.len(), 1, "L0 should be checked first");
-        assert_eq!(l1_accesses.len(), 2, "L1: put (setup) + get (check)");
+        assert_eq!(
+            l1_accesses.len(),
+            1,
+            "L1: put (setup); lookup uses raw access"
+        );
+        assert_eq!(
+            l1_raw_log.lock().await.as_slice(),
+            &[format!("get_raw:{}", key)]
+        );
         assert_eq!(
             l2_accesses.len(),
             0,
@@ -1629,4 +1721,139 @@ async fn test_l0_transient_readonly_probe_recovers() {
     assert_eq!(remote.check_calls.load(Ordering::SeqCst), 2);
     assert_eq!(storage.check().await.unwrap(), CacheMode::ReadWrite);
     assert_eq!(remote.check_calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn test_disk_cache_get_with_raw_hit_and_miss() {
+    // DiskCache overrides get_with_raw to read the entry once; it must agree
+    // with get() / get_raw() on both a miss and a hit.
+    let runtime = RuntimeBuilder::new_multi_thread()
+        .enable_all()
+        .worker_threads(1)
+        .build()
+        .unwrap();
+    let tempdir = TempBuilder::new()
+        .prefix("sccache_disk_get_with_raw")
+        .tempdir()
+        .unwrap();
+    let disk = DiskCache::new(
+        tempdir.path(),
+        1024 * 1024,
+        runtime.handle(),
+        PreprocessorCacheModeConfig::default(),
+        CacheMode::ReadWrite,
+        vec![],
+    );
+
+    runtime.block_on(async {
+        let (miss, raw) = disk.get_with_raw("absent_key").await.unwrap();
+        assert!(matches!(miss, Cache::Miss));
+        assert!(raw.is_none());
+
+        disk.put("present_key", CacheWrite::default())
+            .await
+            .unwrap();
+        let (hit, raw) = disk.get_with_raw("present_key").await.unwrap();
+        assert!(matches!(hit, Cache::Hit(_)));
+        let expected = disk.get_raw("present_key").await.unwrap().unwrap();
+        assert_eq!(raw.unwrap(), expected);
+    });
+}
+
+/// A backend that does not override `get_with_raw`, so it exercises the trait
+/// default. Counts `get()` and `get_raw()` calls.
+struct DefaultGetWithRawStorage {
+    entry: Vec<u8>,
+    get_calls: std::sync::atomic::AtomicU64,
+    raw_calls: std::sync::atomic::AtomicU64,
+    raw_fails: bool,
+}
+
+impl DefaultGetWithRawStorage {
+    fn new(raw_fails: bool) -> Self {
+        Self {
+            entry: CacheWrite::default().finish().unwrap(),
+            get_calls: Default::default(),
+            raw_calls: Default::default(),
+            raw_fails,
+        }
+    }
+}
+
+#[async_trait]
+impl Storage for DefaultGetWithRawStorage {
+    async fn get(&self, key: &str) -> Result<Cache> {
+        self.get_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if key == "hit" {
+            Ok(Cache::Hit(CacheRead::from(Cursor::new(
+                self.entry.clone(),
+            ))?))
+        } else {
+            Ok(Cache::Miss)
+        }
+    }
+    async fn put(&self, _key: &str, _entry: CacheWrite) -> Result<Duration> {
+        Ok(Duration::ZERO)
+    }
+    async fn get_raw(&self, key: &str) -> Result<Option<Bytes>> {
+        self.raw_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.raw_fails {
+            return Err(anyhow!("Intentional raw read failure for testing"));
+        }
+        Ok((key == "hit").then(|| Bytes::from(self.entry.clone())))
+    }
+    fn location(&self) -> String {
+        "DefaultGetWithRaw".to_string()
+    }
+    async fn current_size(&self) -> Result<Option<u64>> {
+        Ok(None)
+    }
+    async fn max_size(&self) -> Result<Option<u64>> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn test_default_get_with_raw_calls_get_raw_only_on_hit() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let runtime = RuntimeBuilder::new_multi_thread()
+        .enable_all()
+        .worker_threads(1)
+        .build()
+        .unwrap();
+    let storage = DefaultGetWithRawStorage::new(false);
+
+    runtime.block_on(async {
+        let (miss, raw) = storage.get_with_raw("miss").await.unwrap();
+        assert!(matches!(miss, Cache::Miss));
+        assert!(raw.is_none());
+        assert_eq!(storage.get_calls.load(SeqCst), 1);
+        assert_eq!(storage.raw_calls.load(SeqCst), 0, "no raw read on a miss");
+
+        let (hit, raw) = storage.get_with_raw("hit").await.unwrap();
+        assert!(matches!(hit, Cache::Hit(_)));
+        assert_eq!(raw.unwrap().to_vec(), storage.entry);
+        assert_eq!(storage.get_calls.load(SeqCst), 2);
+        assert_eq!(storage.raw_calls.load(SeqCst), 1, "one raw read on a hit");
+    });
+}
+
+#[test]
+fn test_default_get_with_raw_swallows_raw_read_error() {
+    // The historical behaviour: a failing get_raw() must not turn a hit into
+    // an error; the hit is returned and backfill is simply skipped.
+    let runtime = RuntimeBuilder::new_multi_thread()
+        .enable_all()
+        .worker_threads(1)
+        .build()
+        .unwrap();
+    let storage = DefaultGetWithRawStorage::new(true);
+
+    runtime.block_on(async {
+        let (hit, raw) = storage.get_with_raw("hit").await.unwrap();
+        assert!(matches!(hit, Cache::Hit(_)));
+        assert!(raw.is_none());
+    });
 }
